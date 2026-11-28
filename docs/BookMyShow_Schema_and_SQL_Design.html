@@ -1,0 +1,542 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>BookMyShow-Scale Ticketing Backend — Database Schema &amp; SQL Design (P1 &amp; P2)</title>
+<style>
+  @page {
+    size: A4;
+    margin: 16mm 14mm 16mm 14mm;
+  }
+  * { box-sizing: border-box; }
+  body {
+    font-family: 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, Helvetica, Arial, sans-serif;
+    color: #1e293b;
+    line-height: 1.48;
+    font-size: 10.5pt;
+    margin: 0;
+    padding: 0;
+  }
+  h1 {
+    font-size: 20pt;
+    color: #0f172a;
+    border-bottom: 3px solid #e11d48;
+    padding-bottom: 8px;
+    margin-top: 0;
+    margin-bottom: 6px;
+  }
+  .subtitle {
+    color: #475569;
+    font-size: 10pt;
+    margin-bottom: 18px;
+  }
+  h2 {
+    font-size: 13.5pt;
+    color: #0f172a;
+    border-left: 4px solid #e11d48;
+    padding-left: 10px;
+    margin-top: 20px;
+    margin-bottom: 8px;
+    page-break-after: avoid;
+  }
+  h3 {
+    font-size: 11pt;
+    color: #1e293b;
+    margin-top: 14px;
+    margin-bottom: 6px;
+    page-break-after: avoid;
+  }
+  p, li { margin: 4px 0 6px 0; }
+  ul { padding-left: 18px; }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 8px 0 14px 0;
+    font-size: 9pt;
+    page-break-inside: avoid;
+  }
+  th, td {
+    border: 1px solid #cbd5e1;
+    padding: 5px 7px;
+    text-align: left;
+    vertical-align: top;
+  }
+  th {
+    background-color: #f1f5f9;
+    color: #0f172a;
+    font-weight: 600;
+  }
+  tr:nth-child(even) td { background-color: #f8fafc; }
+  code {
+    font-family: 'Cascadia Code', 'Consolas', 'Courier New', monospace;
+    background: #f1f5f9;
+    padding: 1px 4px;
+    border-radius: 3px;
+    font-size: 8.8pt;
+    color: #be123c;
+  }
+  pre {
+    background: #0f172a;
+    color: #e2e8f0;
+    padding: 10px 12px;
+    border-radius: 6px;
+    font-family: 'Cascadia Code', 'Consolas', 'Courier New', monospace;
+    font-size: 8.2pt;
+    line-height: 1.4;
+    overflow-x: auto;
+    white-space: pre-wrap;
+    word-break: break-word;
+    margin: 6px 0 12px 0;
+  }
+  .callout {
+    background: #fff1f2;
+    border-left: 4px solid #e11d48;
+    padding: 8px 12px;
+    margin: 10px 0 14px 0;
+    border-radius: 0 4px 4px 0;
+    font-size: 9.5pt;
+    page-break-inside: avoid;
+  }
+  .page-break { page-break-before: always; }
+</style>
+</head>
+<body>
+
+<h1>BookMyShow-Scale Ticketing Backend</h1>
+<div class="subtitle">
+  <strong>Database Schema, Normalization (1NF–BCNF), Concurrency Strategy &amp; MySQL Queries (P1 &amp; P2)</strong><br>
+  Author: Naman Manocha &nbsp;|&nbsp; Target RDBMS: MySQL 8.0+ (InnoDB, <code>utf8mb4</code>)
+</div>
+
+<div class="callout">
+  <strong>Design Summary:</strong> 16 normalized InnoDB tables following 1NF, 2NF, 3NF, and BCNF. Seat-level concurrency is enforced via a dedicated <code>show_seat</code> inventory table with deterministic lock ordering (<code>FOR UPDATE NOWAIT</code>), optimistic <code>version</code> CAS, Redis TTL holds, and idempotent payment webhook deduplication (<code>payment_webhook_event</code>).
+</div>
+
+<h2>1. P1 — Entities, Attributes &amp; Table Structures</h2>
+
+<table>
+  <thead>
+    <tr>
+      <th style="width:17%;">Table</th>
+      <th style="width:16%;">Primary Key</th>
+      <th style="width:39%;">Attributes &amp; Types</th>
+      <th style="width:28%;">Constraints &amp; Indexes</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code>city</code></td>
+      <td><code>city_id</code> (BIGINT)</td>
+      <td><code>name</code>, <code>state</code>, <code>country</code>, <code>timezone</code>, <code>created_at</code></td>
+      <td><code>UNIQUE(name, state, country)</code></td>
+    </tr>
+    <tr>
+      <td><code>theatre</code></td>
+      <td><code>theatre_id</code> (BIGINT)</td>
+      <td><code>city_id</code> (FK), <code>name</code>, <code>address_line</code>, <code>pincode</code>, <code>latitude</code>, <code>longitude</code>, <code>is_active</code>, <code>created_at</code></td>
+      <td><code>KEY idx_theatre_city(city_id, is_active)</code></td>
+    </tr>
+    <tr>
+      <td><code>screen</code></td>
+      <td><code>screen_id</code> (BIGINT)</td>
+      <td><code>theatre_id</code> (FK), <code>screen_name</code>, <code>total_seats</code>, <code>created_at</code></td>
+      <td><code>UNIQUE(theatre_id, screen_name)</code></td>
+    </tr>
+    <tr>
+      <td><code>seat_category</code></td>
+      <td><code>seat_category_id</code> (SMALLINT)</td>
+      <td><code>category_name</code> (<code>CLASSIC</code>, <code>PRIME</code>, <code>RECLINER</code>)</td>
+      <td><code>UNIQUE(category_name)</code></td>
+    </tr>
+    <tr>
+      <td><code>seat</code></td>
+      <td><code>seat_id</code> (BIGINT)</td>
+      <td><code>screen_id</code> (FK), <code>seat_category_id</code> (FK), <code>row_label</code>, <code>seat_number</code>, <code>is_active</code></td>
+      <td><code>UNIQUE(screen_id, row_label, seat_number)</code></td>
+    </tr>
+    <tr>
+      <td><code>movie</code></td>
+      <td><code>movie_id</code> (BIGINT)</td>
+      <td><code>title</code>, <code>duration_minutes</code>, <code>censor_rating</code>, <code>release_date</code>, <code>description</code>, <code>created_at</code></td>
+      <td><code>KEY idx_movie_release(release_date)</code></td>
+    </tr>
+    <tr>
+      <td><code>language</code></td>
+      <td><code>language_id</code> (SMALLINT)</td>
+      <td><code>language_name</code> (<code>English</code>, <code>Hindi</code>, etc.)</td>
+      <td><code>UNIQUE(language_name)</code></td>
+    </tr>
+    <tr>
+      <td><code>format</code></td>
+      <td><code>format_id</code> (SMALLINT)</td>
+      <td><code>format_name</code> (<code>2D</code>, <code>IMAX 2D</code>, <code>4DX</code>)</td>
+      <td><code>UNIQUE(format_name)</code></td>
+    </tr>
+    <tr>
+      <td><code>movie_show</code></td>
+      <td><code>show_id</code> (BIGINT)</td>
+      <td><code>movie_id</code>, <code>screen_id</code>, <code>language_id</code>, <code>format_id</code> (FKs), <code>show_date</code>, <code>start_time</code>, <code>end_time</code>, <code>status</code></td>
+      <td><code>UNIQUE(screen_id, show_date, start_time)</code>; <code>KEY idx_show_date_screen(show_date, screen_id, start_time)</code></td>
+    </tr>
+    <tr>
+      <td><code>show_seat_tier_price</code></td>
+      <td><code>(show_id, seat_category_id)</code></td>
+      <td><code>show_id</code> (FK), <code>seat_category_id</code> (FK), <code>price_paise</code> (INT UNSIGNED)</td>
+      <td>Composite PK ensures price depends on both show &amp; tier</td>
+    </tr>
+    <tr>
+      <td><code>user_account</code></td>
+      <td><code>user_id</code> (BIGINT)</td>
+      <td><code>full_name</code>, <code>email</code>, <code>phone</code>, <code>created_at</code></td>
+      <td><code>UNIQUE(email)</code>, <code>UNIQUE(phone)</code></td>
+    </tr>
+    <tr>
+      <td><code>booking</code></td>
+      <td><code>booking_id</code> (BIGINT)</td>
+      <td><code>booking_ref</code> (CHAR 26), <code>user_id</code> (FK), <code>show_id</code> (FK), <code>status</code>, <code>total_amount_paise</code>, <code>hold_expires_at</code></td>
+      <td><code>UNIQUE(booking_ref)</code>; <code>KEY idx_booking_expiry(status, hold_expires_at)</code></td>
+    </tr>
+    <tr>
+      <td><code>show_seat</code></td>
+      <td><code>show_seat_id</code> (BIGINT)</td>
+      <td><code>show_id</code> (FK), <code>seat_id</code> (FK), <code>status</code>, <code>held_by_booking_id</code> (FK), <code>hold_expires_at</code>, <code>version</code></td>
+      <td><code>UNIQUE(show_id, seat_id)</code>; <code>KEY idx_show_status_expiry(show_id, status, hold_expires_at)</code></td>
+    </tr>
+    <tr>
+      <td><code>booking_seat</code></td>
+      <td><code>booking_seat_id</code> (BIGINT)</td>
+      <td><code>booking_id</code> (FK), <code>show_seat_id</code> (FK), <code>price_paise</code>, <code>created_at</code></td>
+      <td><code>UNIQUE(booking_id, show_seat_id)</code></td>
+    </tr>
+    <tr>
+      <td><code>payment</code></td>
+      <td><code>payment_id</code> (BIGINT)</td>
+      <td><code>booking_id</code> (FK), <code>idempotency_key</code>, <code>gateway_name</code>, <code>gateway_order_id</code>, <code>gateway_payment_id</code>, <code>amount_paise</code>, <code>status</code></td>
+      <td><code>UNIQUE(idempotency_key)</code>, <code>UNIQUE(gateway_order_id)</code>, <code>UNIQUE(gateway_payment_id)</code></td>
+    </tr>
+    <tr>
+      <td><code>payment_webhook_event</code></td>
+      <td><code>event_id</code> (VARCHAR 128)</td>
+      <td><code>gateway_name</code>, <code>event_type</code>, <code>payload_hash</code>, <code>processing_status</code>, <code>received_at</code>, <code>processed_at</code></td>
+      <td><code>PRIMARY KEY(event_id)</code> enforces webhook idempotency</td>
+    </tr>
+  </tbody>
+</table>
+
+<h2>2. Normalization Proof (1NF, 2NF, 3NF, BCNF)</h2>
+<ul>
+  <li><strong>1NF:</strong> All attributes are atomic—seat positions are split into <code>row_label</code> + <code>seat_number</code>; languages and formats are normalized into <code>language</code> and <code>format</code> tables; booked seats are stored as individual rows in <code>booking_seat</code>.</li>
+  <li><strong>2NF:</strong> No partial dependencies exist. In the composite-PK table <code>show_seat_tier_price(show_id, seat_category_id)</code>, <code>price_paise</code> depends on the full key.</li>
+  <li><strong>3NF:</strong> No transitive dependencies exist. <code>theatre_id</code> is omitted from <code>movie_show</code> because <code>show_id &rarr; screen_id &rarr; theatre_id</code>. Similarly, <code>city</code> attributes (<code>state</code>, <code>timezone</code>) are isolated from <code>theatre</code>, and <code>price_paise</code> is excluded from <code>seat_category</code> and <code>show_seat</code>.</li>
+  <li><strong>BCNF:</strong> Every determinant in every table is a superkey. Surrogate primary keys (<code>*_id</code>) and natural <code>UNIQUE</code> constraints guarantee no non-trivial functional dependency has a non-superkey determinant.</li>
+</ul>
+
+<h2>3. High-Concurrency Locking &amp; Hold Strategy</h2>
+<ul>
+  <li><strong>Row-Level Locking on <code>show_seat</code>:</strong> Materializing one row per <code>(show_id, seat_id)</code> lets InnoDB lock only the requested seats. Callers sort <code>seat_id</code> ascending before <code>SELECT ... FOR UPDATE NOWAIT</code> to eliminate circular deadlocks and fail fast under flash-sale contention.</li>
+  <li><strong>Redis + MySQL Dual Guard:</strong> Redis handles sub-millisecond distributed holds (<code>SET NX EX 600</code>) and TTL expiration; MySQL remains the durable source of truth via conditional <code>UPDATE</code> (<code>status = 'AVAILABLE' OR (status = 'HELD' AND hold_expires_at &lt; NOW())</code>) and optimistic <code>version</code> checks.</li>
+  <li><strong>No Lost Holds:</strong> Expired holds are both immediately claimable in the acquisition predicate and reclaimed in bounded batches (<code>LIMIT 1000</code>) by a background sweeper.</li>
+  <li><strong>Idempotent Webhooks:</strong> <code>INSERT IGNORE INTO payment_webhook_event</code> deduplicates retried gateway events on <code>event_id</code> PK before confirming bookings.</li>
+</ul>
+
+<div class="page-break"></div>
+
+<h2>4. Sample Table Entries (Example Rows)</h2>
+
+<h3><code>theatre</code></h3>
+<table>
+  <thead><tr><th>theatre_id</th><th>city_id</th><th>name</th><th>pincode</th><th>is_active</th></tr></thead>
+  <tbody>
+    <tr><td>1</td><td>1</td><td>PVR: Ambience Mall, Gurgaon</td><td>122002</td><td>1</td></tr>
+    <tr><td>2</td><td>1</td><td>INOX: WorldMark, Sector 65</td><td>122018</td><td>1</td></tr>
+  </tbody>
+</table>
+
+<h3><code>movie_show</code> (Selected Rows for 2026-11-29)</h3>
+<table>
+  <thead><tr><th>show_id</th><th>movie_id</th><th>screen_id</th><th>language_id</th><th>format_id</th><th>show_date</th><th>start_time</th><th>end_time</th><th>status</th></tr></thead>
+  <tbody>
+    <tr><td>1</td><td>1</td><td>2</td><td>1</td><td>2</td><td>2026-11-29</td><td>10:30:00</td><td>13:15:00</td><td>SCHEDULED</td></tr>
+    <tr><td>2</td><td>1</td><td>2</td><td>1</td><td>2</td><td>2026-11-29</td><td>14:15:00</td><td>17:00:00</td><td>HOUSEFULL</td></tr>
+    <tr><td>3</td><td>1</td><td>1</td><td>2</td><td>1</td><td>2026-11-29</td><td>18:00:00</td><td>20:45:00</td><td>SCHEDULED</td></tr>
+    <tr><td>5</td><td>3</td><td>1</td><td>2</td><td>1</td><td>2026-11-29</td><td>11:00:00</td><td>13:22:00</td><td>SCHEDULED</td></tr>
+  </tbody>
+</table>
+
+<h3><code>show_seat</code></h3>
+<table>
+  <thead><tr><th>show_seat_id</th><th>show_id</th><th>seat_id</th><th>status</th><th>held_by_booking_id</th><th>hold_expires_at</th><th>version</th></tr></thead>
+  <tbody>
+    <tr><td>1</td><td>3</td><td>1</td><td>AVAILABLE</td><td>NULL</td><td>NULL</td><td>0</td></tr>
+    <tr><td>3</td><td>3</td><td>3</td><td>BOOKED</td><td>1</td><td>NULL</td><td>1</td></tr>
+    <tr><td>5</td><td>1</td><td>6</td><td>HELD</td><td>2</td><td>2026-11-28 22:55:00</td><td>1</td></tr>
+  </tbody>
+</table>
+
+<h2>5. P1 — Executable MySQL DDL (<code>01_schema.sql</code>)</h2>
+<pre>CREATE DATABASE IF NOT EXISTS bookmyshow_ticketing
+  CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+USE bookmyshow_ticketing;
+
+CREATE TABLE city (
+    city_id     BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    name        VARCHAR(100)    NOT NULL,
+    state       VARCHAR(100)    NOT NULL,
+    country     VARCHAR(100)    NOT NULL DEFAULT 'India',
+    timezone    VARCHAR(64)     NOT NULL DEFAULT 'Asia/Kolkata',
+    created_at  TIMESTAMP       NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (city_id),
+    UNIQUE KEY uq_city_state_country (name, state, country)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE theatre (
+    theatre_id    BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    city_id       BIGINT UNSIGNED NOT NULL,
+    name          VARCHAR(150)    NOT NULL,
+    address_line  VARCHAR(255)    NOT NULL,
+    pincode       VARCHAR(10)     NOT NULL,
+    latitude      DECIMAL(9, 6)   NULL,
+    longitude     DECIMAL(9, 6)   NULL,
+    is_active     TINYINT(1)      NOT NULL DEFAULT 1,
+    created_at    TIMESTAMP       NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (theatre_id),
+    KEY idx_theatre_city (city_id, is_active),
+    CONSTRAINT fk_theatre_city FOREIGN KEY (city_id) REFERENCES city (city_id)
+        ON UPDATE CASCADE ON DELETE RESTRICT
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE screen (
+    screen_id    BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    theatre_id   BIGINT UNSIGNED NOT NULL,
+    screen_name  VARCHAR(50)     NOT NULL,
+    total_seats  INT UNSIGNED    NOT NULL,
+    created_at   TIMESTAMP       NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (screen_id),
+    UNIQUE KEY uq_theatre_screen (theatre_id, screen_name),
+    CONSTRAINT fk_screen_theatre FOREIGN KEY (theatre_id) REFERENCES theatre (theatre_id)
+        ON UPDATE CASCADE ON DELETE RESTRICT
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE seat_category (
+    seat_category_id  SMALLINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    category_name     VARCHAR(50)       NOT NULL,
+    PRIMARY KEY (seat_category_id),
+    UNIQUE KEY uq_seat_category_name (category_name)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE seat (
+    seat_id           BIGINT UNSIGNED   NOT NULL AUTO_INCREMENT,
+    screen_id         BIGINT UNSIGNED   NOT NULL,
+    seat_category_id  SMALLINT UNSIGNED NOT NULL,
+    row_label         VARCHAR(5)        NOT NULL,
+    seat_number       SMALLINT UNSIGNED NOT NULL,
+    is_active         TINYINT(1)        NOT NULL DEFAULT 1,
+    PRIMARY KEY (seat_id),
+    UNIQUE KEY uq_screen_row_seat (screen_id, row_label, seat_number),
+    KEY idx_seat_category (seat_category_id),
+    CONSTRAINT fk_seat_screen FOREIGN KEY (screen_id) REFERENCES screen (screen_id)
+        ON UPDATE CASCADE ON DELETE RESTRICT,
+    CONSTRAINT fk_seat_category FOREIGN KEY (seat_category_id) REFERENCES seat_category (seat_category_id)
+        ON UPDATE CASCADE ON DELETE RESTRICT
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE movie (
+    movie_id          BIGINT UNSIGNED   NOT NULL AUTO_INCREMENT,
+    title             VARCHAR(200)      NOT NULL,
+    duration_minutes  SMALLINT UNSIGNED NOT NULL,
+    censor_rating     VARCHAR(10)       NOT NULL,
+    release_date      DATE              NOT NULL,
+    description       TEXT              NULL,
+    created_at        TIMESTAMP         NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (movie_id),
+    KEY idx_movie_release (release_date)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE language (
+    language_id    SMALLINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    language_name  VARCHAR(50)       NOT NULL,
+    PRIMARY KEY (language_id),
+    UNIQUE KEY uq_language_name (language_name)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE format (
+    format_id    SMALLINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    format_name  VARCHAR(30)       NOT NULL,
+    PRIMARY KEY (format_id),
+    UNIQUE KEY uq_format_name (format_name)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE movie_show (
+    show_id      BIGINT UNSIGNED   NOT NULL AUTO_INCREMENT,
+    movie_id     BIGINT UNSIGNED   NOT NULL,
+    screen_id    BIGINT UNSIGNED   NOT NULL,
+    language_id  SMALLINT UNSIGNED NOT NULL,
+    format_id    SMALLINT UNSIGNED NOT NULL,
+    show_date    DATE              NOT NULL,
+    start_time   TIME              NOT NULL,
+    end_time     TIME              NOT NULL,
+    status       ENUM('SCHEDULED', 'HOUSEFULL', 'CANCELLED', 'COMPLETED') NOT NULL DEFAULT 'SCHEDULED',
+    created_at   TIMESTAMP         NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (show_id),
+    UNIQUE KEY uq_screen_date_time (screen_id, show_date, start_time),
+    KEY idx_show_date_screen (show_date, screen_id, start_time),
+    KEY idx_show_movie_date (movie_id, show_date),
+    CONSTRAINT fk_show_movie FOREIGN KEY (movie_id) REFERENCES movie (movie_id) ON UPDATE CASCADE ON DELETE RESTRICT,
+    CONSTRAINT fk_show_screen FOREIGN KEY (screen_id) REFERENCES screen (screen_id) ON UPDATE CASCADE ON DELETE RESTRICT,
+    CONSTRAINT fk_show_language FOREIGN KEY (language_id) REFERENCES language (language_id) ON UPDATE CASCADE ON DELETE RESTRICT,
+    CONSTRAINT fk_show_format FOREIGN KEY (format_id) REFERENCES format (format_id) ON UPDATE CASCADE ON DELETE RESTRICT
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE show_seat_tier_price (
+    show_id           BIGINT UNSIGNED   NOT NULL,
+    seat_category_id  SMALLINT UNSIGNED NOT NULL,
+    price_paise       INT UNSIGNED      NOT NULL,
+    PRIMARY KEY (show_id, seat_category_id),
+    CONSTRAINT fk_price_show FOREIGN KEY (show_id) REFERENCES movie_show (show_id) ON UPDATE CASCADE ON DELETE CASCADE,
+    CONSTRAINT fk_price_category FOREIGN KEY (seat_category_id) REFERENCES seat_category (seat_category_id) ON UPDATE CASCADE ON DELETE RESTRICT
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE user_account (
+    user_id     BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    full_name   VARCHAR(120)    NOT NULL,
+    email       VARCHAR(255)    NOT NULL,
+    phone       VARCHAR(20)     NOT NULL,
+    created_at  TIMESTAMP       NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (user_id),
+    UNIQUE KEY uq_user_email (email),
+    UNIQUE KEY uq_user_phone (phone)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE booking (
+    booking_id          BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    booking_ref         CHAR(26)        NOT NULL,
+    user_id             BIGINT UNSIGNED NOT NULL,
+    show_id             BIGINT UNSIGNED NOT NULL,
+    status              ENUM('INITIATED', 'HELD', 'CONFIRMED', 'EXPIRED', 'CANCELLED', 'FAILED') NOT NULL DEFAULT 'INITIATED',
+    total_amount_paise  INT UNSIGNED    NOT NULL DEFAULT 0,
+    hold_expires_at     TIMESTAMP       NULL,
+    created_at          TIMESTAMP       NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at          TIMESTAMP       NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (booking_id),
+    UNIQUE KEY uq_booking_ref (booking_ref),
+    KEY idx_booking_user (user_id, created_at),
+    KEY idx_booking_expiry (status, hold_expires_at),
+    CONSTRAINT fk_booking_user FOREIGN KEY (user_id) REFERENCES user_account (user_id) ON UPDATE CASCADE ON DELETE RESTRICT,
+    CONSTRAINT fk_booking_show FOREIGN KEY (show_id) REFERENCES movie_show (show_id) ON UPDATE CASCADE ON DELETE RESTRICT
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE show_seat (
+    show_seat_id        BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    show_id             BIGINT UNSIGNED NOT NULL,
+    seat_id             BIGINT UNSIGNED NOT NULL,
+    status              ENUM('AVAILABLE', 'HELD', 'BOOKED', 'BLOCKED') NOT NULL DEFAULT 'AVAILABLE',
+    held_by_booking_id  BIGINT UNSIGNED NULL,
+    hold_expires_at     TIMESTAMP       NULL,
+    version             INT UNSIGNED    NOT NULL DEFAULT 0,
+    updated_at          TIMESTAMP       NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (show_seat_id),
+    UNIQUE KEY uq_show_seat (show_id, seat_id),
+    KEY idx_show_status_expiry (show_id, status, hold_expires_at),
+    KEY idx_held_booking (held_by_booking_id),
+    CONSTRAINT fk_show_seat_show FOREIGN KEY (show_id) REFERENCES movie_show (show_id) ON UPDATE CASCADE ON DELETE CASCADE,
+    CONSTRAINT fk_show_seat_seat FOREIGN KEY (seat_id) REFERENCES seat (seat_id) ON UPDATE CASCADE ON DELETE RESTRICT,
+    CONSTRAINT fk_show_seat_booking FOREIGN KEY (held_by_booking_id) REFERENCES booking (booking_id) ON UPDATE CASCADE ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE booking_seat (
+    booking_seat_id  BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    booking_id       BIGINT UNSIGNED NOT NULL,
+    show_seat_id     BIGINT UNSIGNED NOT NULL,
+    price_paise      INT UNSIGNED    NOT NULL,
+    created_at       TIMESTAMP       NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (booking_seat_id),
+    UNIQUE KEY uq_booking_show_seat (booking_id, show_seat_id),
+    KEY idx_booking_seat_show_seat (show_seat_id),
+    CONSTRAINT fk_bs_booking FOREIGN KEY (booking_id) REFERENCES booking (booking_id) ON UPDATE CASCADE ON DELETE CASCADE,
+    CONSTRAINT fk_bs_show_seat FOREIGN KEY (show_seat_id) REFERENCES show_seat (show_seat_id) ON UPDATE CASCADE ON DELETE RESTRICT
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE payment (
+    payment_id          BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    booking_id          BIGINT UNSIGNED NOT NULL,
+    idempotency_key     VARCHAR(128)    NOT NULL,
+    gateway_name        VARCHAR(50)     NOT NULL,
+    gateway_order_id    VARCHAR(128)    NOT NULL,
+    gateway_payment_id  VARCHAR(128)    NULL,
+    amount_paise        INT UNSIGNED    NOT NULL,
+    status              ENUM('PENDING', 'CAPTURED', 'FAILED', 'REFUNDED') NOT NULL DEFAULT 'PENDING',
+    created_at          TIMESTAMP       NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at          TIMESTAMP       NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (payment_id),
+    UNIQUE KEY uq_payment_idempotency (idempotency_key),
+    UNIQUE KEY uq_gateway_order (gateway_order_id),
+    UNIQUE KEY uq_gateway_payment (gateway_payment_id),
+    KEY idx_payment_booking (booking_id),
+    CONSTRAINT fk_payment_booking FOREIGN KEY (booking_id) REFERENCES booking (booking_id) ON UPDATE CASCADE ON DELETE RESTRICT
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE payment_webhook_event (
+    event_id           VARCHAR(128) NOT NULL,
+    gateway_name       VARCHAR(50)  NOT NULL,
+    event_type         VARCHAR(80)  NOT NULL,
+    payload_hash       CHAR(64)     NOT NULL,
+    processing_status  ENUM('RECEIVED', 'PROCESSED', 'IGNORED', 'FAILED') NOT NULL DEFAULT 'RECEIVED',
+    received_at        TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    processed_at       TIMESTAMP    NULL,
+    PRIMARY KEY (event_id),
+    KEY idx_webhook_status (processing_status, received_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;</pre>
+
+<h2>6. P2 — Query: List All Shows on a Given Date at a Given Theatre</h2>
+<pre>-- Query A: Normalized row-per-show output (uses idx_show_date_screen)
+SELECT
+    m.movie_id,
+    m.title                                AS movie_title,
+    m.censor_rating,
+    m.duration_minutes,
+    l.language_name                        AS language,
+    f.format_name                          AS format,
+    sc.screen_id,
+    sc.screen_name,
+    ms.show_id,
+    ms.show_date,
+    TIME_FORMAT(ms.start_time, '%h:%i %p') AS show_timing,
+    ms.start_time,
+    ms.end_time,
+    ms.status
+FROM movie_show ms
+INNER JOIN screen sc   ON ms.screen_id = sc.screen_id
+INNER JOIN theatre t   ON sc.theatre_id = t.theatre_id
+INNER JOIN movie m     ON ms.movie_id = m.movie_id
+INNER JOIN language l  ON ms.language_id = l.language_id
+INNER JOIN format f    ON ms.format_id = f.format_id
+WHERE t.theatre_id = 1
+  AND ms.show_date = '2026-11-29'
+  AND ms.status IN ('SCHEDULED', 'HOUSEFULL')
+ORDER BY m.title ASC, l.language_name ASC, f.format_name ASC, ms.start_time ASC;
+
+-- Query B: UI-grouped output per Movie + Language + Format
+SELECT
+    m.movie_id,
+    m.title AS movie_title,
+    m.censor_rating,
+    l.language_name AS language,
+    f.format_name AS format,
+    GROUP_CONCAT(
+        CONCAT(TIME_FORMAT(ms.start_time, '%h:%i %p'), ' (', sc.screen_name, ' - ', ms.status, ')')
+        ORDER BY ms.start_time ASC SEPARATOR ', '
+    ) AS show_timings
+FROM movie_show ms
+INNER JOIN screen sc   ON ms.screen_id = sc.screen_id
+INNER JOIN theatre t   ON sc.theatre_id = t.theatre_id
+INNER JOIN movie m     ON ms.movie_id = m.movie_id
+INNER JOIN language l  ON ms.language_id = l.language_id
+INNER JOIN format f    ON ms.format_id = f.format_id
+WHERE t.theatre_id = 1
+  AND ms.show_date = '2026-11-29'
+  AND ms.status IN ('SCHEDULED', 'HOUSEFULL')
+GROUP BY m.movie_id, m.title, m.censor_rating, l.language_name, f.format_name
+ORDER BY m.title ASC, l.language_name ASC, f.format_name ASC;</pre>
+
+</body>
+</html>
